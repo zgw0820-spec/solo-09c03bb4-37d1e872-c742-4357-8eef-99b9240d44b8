@@ -23,6 +23,7 @@ from __future__ import annotations
 import os
 import shutil
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -48,7 +49,9 @@ class CalibrationSession:
         self.ledger = ActivationLedger(max_rows)
         self.dir = temp_root / self.id
         self.dir.mkdir(parents=True, exist_ok=False)
-        self.state = "open"  # open -> finalizing -> committed | failed | aborted
+        # open -> finalizing -> committed | failed
+        # open -> aborting   -> aborted
+        self.state = "open"
         self.n_rows = 0
         self.n_batches = 0
         self.temp_file_bytes = 0
@@ -56,6 +59,17 @@ class CalibrationSession:
         self._sum1 = np.zeros(FEATURE_DIM)
         self._sumsq1 = np.zeros(FEATURE_DIM)
         self._lock = threading.Lock()
+
+    @property
+    def is_terminal(self) -> bool:
+        """True once the round is fully done (committed/failed/aborted)."""
+        with self._lock:
+            return self.state in ("committed", "failed", "aborted")
+
+    @property
+    def current_state(self) -> str:
+        with self._lock:
+            return self.state
 
     # ------------------------------------------------------------------
     # batch intake
@@ -125,14 +139,31 @@ class CalibrationSession:
     # ------------------------------------------------------------------
     # finalize
     # ------------------------------------------------------------------
-    def finalize(self, store: StatsStore, fail_after_layer1: bool = False) -> dict:
+    def _begin_finalize(self) -> None:
+        """open -> finalizing, atomically rejecting empty / non-open rounds.
+
+        A rejected (empty) round stays ``open`` so the same session can still
+        accept more batches or be aborted; the manager keeps the slot held.
+        """
         with self._lock:
             if self.state != "open":
                 raise CalibrationError(f"session is {self.state}")
             if self.n_rows == 0:
                 raise CalibrationError("no batches uploaded")
             self.state = "finalizing"
+
+    def finalize(
+        self,
+        store: StatsStore,
+        fail_after_layer1: bool = False,
+        demo_hold_ms: int = 0,
+    ) -> dict:
+        self._begin_finalize()
         try:
+            # Demo-only: keep the round in "finalizing" so a concurrent demo
+            # can observe the 409. Bounded and off by default.
+            if demo_hold_ms > 0:
+                time.sleep(min(demo_hold_ms, 5000) / 1000.0)
             # Layer-1 statistics over ALL samples: per-channel mean and
             # population variance (ddof=0) of the pre-normalization input.
             mean1 = self._sum1 / self.n_rows
@@ -146,25 +177,36 @@ class CalibrationSession:
 
             mean2, var2 = self._accumulate_layer2(mean1, var1)
 
-            # Both layers' new statistics take effect together, only now.
+            # Build the whole response before committing, so nothing that can
+            # fail runs after the version bump.
+            result = {
+                "session_id": self.id,
+                "total_rows": self.n_rows,
+                "layer1": {"mean": mean1.tolist(), "var": var1.tolist()},
+                "layer2": {"mean": mean2.tolist(), "var": var2.tolist()},
+                "peak_activation_rows": self.ledger.peak,
+                "layer1_computed_rows": self.layer1_computed_rows,
+                "temp_file_bytes": self.temp_file_bytes,
+            }
+            # Both layers' new statistics take effect together, only now, and
+            # exactly once: only the request that won open -> finalizing gets
+            # here, every duplicate was rejected by _begin_finalize.
             new_version = store.commit(BNStats(mean1, var1, mean2, var2))
         except Exception:
-            self.state = "failed"
+            # Nothing was committed. Remove this round's temp files *before*
+            # marking it terminal, so a terminal state always means "cleaned".
             self._cleanup()
+            with self._lock:
+                self.state = "failed"
             raise
 
-        self.state = "committed"
-        result = {
-            "session_id": self.id,
-            "version": new_version,
-            "total_rows": self.n_rows,
-            "layer1": {"mean": mean1.tolist(), "var": var1.tolist()},
-            "layer2": {"mean": mean2.tolist(), "var": var2.tolist()},
-            "peak_activation_rows": self.ledger.peak,
-            "layer1_computed_rows": self.layer1_computed_rows,
-            "temp_file_bytes": self.temp_file_bytes,
-        }
+        result["version"] = new_version
+        # Clean up first, then publish the terminal state. Both happen before
+        # the manager frees the slot, so the next round can only start once
+        # this round's temp files are gone.
         self._cleanup()
+        with self._lock:
+            self.state = "committed"
         return result
 
     def _accumulate_layer2(
@@ -210,12 +252,25 @@ class CalibrationSession:
     # ------------------------------------------------------------------
     # lifecycle
     # ------------------------------------------------------------------
-    def abort(self) -> None:
+    def _begin_abort(self) -> None:
+        """open -> aborting, atomically rejecting non-open rounds.
+
+        ``aborting`` is *not* terminal: a concurrent finalize/abort still gets
+        a rejection (409), and the active slot stays occupied until the temp
+        files are gone.
+        """
         with self._lock:
             if self.state != "open":
                 raise CalibrationError(f"session is {self.state}")
+            self.state = "aborting"
+
+    def abort(self) -> None:
+        self._begin_abort()
+        # Remove temp files before the session is observable as terminal;
+        # the manager frees the active slot only after abort() returns.
+        self._cleanup()
+        with self._lock:
             self.state = "aborted"
-            self._cleanup()
 
     def _cleanup(self) -> None:
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -223,7 +278,7 @@ class CalibrationSession:
     def status(self) -> dict:
         return {
             "session_id": self.id,
-            "state": self.state,
+            "state": self.current_state,
             "batches": self.n_batches,
             "rows": self.n_rows,
             "temp_file_bytes": self.temp_file_bytes,
@@ -274,22 +329,49 @@ class CalibrationManager:
         session.add_batch(features)
         return session.status()
 
-    def finalize(self, session_id: str, fail_after_layer1: bool) -> dict:
+    def finalize(
+        self, session_id: str, fail_after_layer1: bool, demo_hold_ms: int = 0
+    ) -> dict:
         session = self._require_active(session_id)
         try:
-            return session.finalize(self.store, fail_after_layer1)
-        finally:
+            result = session.finalize(self.store, fail_after_layer1, demo_hold_ms)
+        except CalibrationError:
+            # A *rejected* finalize (empty round, duplicate finalize, wrong
+            # state) does not end the round: keep the slot occupied so the
+            # operator can still upload or abort in this session.
+            if not session.is_terminal:
+                raise
+            # Otherwise the round really ran and failed: it is terminal and
+            # already cleaned up -- retire it and free the slot.
             self._retire(session)
+            raise
+        except Exception:
+            if session.is_terminal:
+                self._retire(session)
+            raise
+        self._retire(session)
+        return result
 
     def abort(self, session_id: str) -> dict:
         session = self._require_active(session_id)
         try:
             session.abort()
-            return session.status()
-        finally:
+        except CalibrationError:
+            if not session.is_terminal:
+                raise  # rejected abort: the round continues in this slot
             self._retire(session)
+            raise
+        self._retire(session)
+        return session.status()
 
     def _retire(self, session: CalibrationSession) -> None:
+        """Free the active slot; only called after the round is terminal.
+
+        The state flip (committed/failed/aborted) and the temp-file cleanup
+        both happen inside the session before this runs, and this method
+        holds the manager lock while dropping ``_active`` -- so a new round
+        can only start once this round is finished and its files are gone.
+        """
         with self._lock:
             if self._active is session:
                 self._active = None

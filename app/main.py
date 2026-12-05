@@ -47,6 +47,9 @@ class FinalizeRequest(BaseModel):
     # Demo-only fault injection: raise after layer-1 statistics are done,
     # before anything is committed.
     fail_after_layer1: bool = False
+    # Demo-only: hold the round in "finalizing" for up to 5s so a concurrent
+    # duplicate finalize / abort / start can be shown returning 409.
+    demo_hold_ms: int = Field(default=0, ge=0, le=5000)
 
 
 def _check_dims(features: list[list[float]]) -> None:
@@ -136,7 +139,7 @@ def calibration_add_batch(session_id: str, req: BatchRequest) -> dict:
 @app.post("/calibration/{session_id}/finalize")
 def calibration_finalize(session_id: str, req: FinalizeRequest) -> dict:
     try:
-        return manager.finalize(session_id, req.fail_after_layer1)
+        return manager.finalize(session_id, req.fail_after_layer1, req.demo_hold_ms)
     except SimulatedFault as exc:
         # Injected fault: nothing was committed; the old version still serves.
         raise HTTPException(status_code=500, detail=str(exc)) from exc
